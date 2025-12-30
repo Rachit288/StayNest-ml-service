@@ -2,6 +2,8 @@ from fastapi import FastAPI, HTTPException
 from pydantic import BaseModel
 from typing import Optional, List
 import traceback
+import os
+import uvicorn
 
 # Import the Lazy Loader Function
 from app.recommender import RecommendationEngine
@@ -96,3 +98,12 @@ def get_embedding(payload: EmbeddingRequest):
         return {"embedding": vector}
     except Exception as e:
         raise HTTPException(status_code=500, detail=str(e))
+    
+if __name__ == "__main__":
+    port = int(os.environ.get("PORT", 8000))
+    uvicorn.run(
+        "app.main:app",
+        host="0.0.0.0",
+        port=port,
+        reload=False
+    )
