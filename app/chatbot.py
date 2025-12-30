@@ -4,7 +4,7 @@ from dotenv import load_dotenv
 from llama_index.core import VectorStoreIndex, Settings
 from llama_index.core.schema import TextNode
 from llama_index.vector_stores.mongodb import MongoDBAtlasVectorSearch
-from llama_index.llms.gemini import Gemini
+from llama_index.llms.google_genai import GoogleGenAI
 from llama_index.embeddings.huggingface import HuggingFaceEmbedding
 from llama_index.core.vector_stores.types import VectorStoreQuery, VectorStoreQueryResult
 from llama_index.core.retrievers import VectorIndexAutoRetriever
@@ -110,7 +110,7 @@ def get_chat_engine():
     print("⚡ Initializing Chatbot Components...")
 
     # 1. Setup Models
-    Settings.llm = Gemini(model="models/gemma-3-27b-it")
+    Settings.llm = GoogleGenAI(model="models/gemma-3-27b-it")
     _embed_model = HuggingFaceEmbedding(model_name="BAAI/bge-small-en-v1.5")
     Settings.embed_model = _embed_model
 
