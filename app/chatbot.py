@@ -1,123 +1,193 @@
 import os
 import pymongo
 from dotenv import load_dotenv
-from llama_index.core import VectorStoreIndex, StorageContext, Settings
+from llama_index.core import VectorStoreIndex, Settings
 from llama_index.core.schema import TextNode
 from llama_index.vector_stores.mongodb import MongoDBAtlasVectorSearch
 from llama_index.llms.gemini import Gemini
 from llama_index.embeddings.huggingface import HuggingFaceEmbedding
 from llama_index.core.vector_stores.types import VectorStoreQuery, VectorStoreQueryResult
+from llama_index.core.retrievers import VectorIndexAutoRetriever
+from llama_index.core.vector_stores import MetadataInfo, VectorStoreInfo
+from llama_index.core.chat_engine import ContextChatEngine
+
+# Suppress warnings
+import warnings
+warnings.filterwarnings("ignore", category=FutureWarning)
 
 load_dotenv()
 
 # CONFIGURATION
 MONGO_URI = os.getenv("MONGO_ATLAS_URL")
-DB_NAME = "test" 
+DB_NAME = "test"
 COLLECTION_NAME = "listings"
 INDEX_NAME = "vector_index"
 
-# --- CUSTOM CLASS TO FIX BUGS ---
+# --- GLOBAL SINGLETONS ---
+_chat_engine = None
+_vector_store = None
+_embed_model = None
+
 class SafeMongoDBAtlasVectorSearch(MongoDBAtlasVectorSearch):
     """
-    Fixes two critical issues:
-    1. Manually builds the aggregation pipeline (Fixes TypeError)
-    2. Converts ObjectId to String (Fixes Pydantic/LlamaIndex crash)
+    Fixes ObjectId conversion and adds Metadata Filtering support.
     """
     def _query(self, query: VectorStoreQuery, **kwargs) -> VectorStoreQueryResult:
-        # 1. Construct the MongoDB Aggregation Pipeline
-        # We must translate the LlamaIndex query into a MongoDB $vectorSearch
+        # 1. Build Params
         params = {
             "index": self._vector_index_name,
             "path": self._embedding_key,
             "queryVector": query.query_embedding,
-            "numCandidates": query.similarity_top_k * 10, # Scan 10x more candidates for accuracy
+            "numCandidates": query.similarity_top_k * 10,
             "limit": query.similarity_top_k,
         }
 
+        # 2. Add Filters
+        if query.filters:
+            mongo_filter = {}
+            for f in query.filters.filters:
+                if f.operator.value == "==": mongo_filter[f.key] = f.value
+                elif f.operator.value == ">": mongo_filter[f.key] = {"$gt": f.value}
+                elif f.operator.value == "<": mongo_filter[f.key] = {"$lt": f.value}
+                elif f.operator.value == ">=": mongo_filter[f.key] = {"$gte": f.value}
+                elif f.operator.value == "<=": mongo_filter[f.key] = {"$lte": f.value}
+            
+            if mongo_filter:
+                params["filter"] = mongo_filter
+
+        # 3. Pipeline
         pipeline = [
             {"$vectorSearch": params},
             {
                 "$project": {
                     "_id": 1,
-                    self._text_key: 1,       # 'text_for_ai'
-                    self._metadata_key: 1,   # 'image'
+                    self._text_key: 1,
+                    self._metadata_key: 1,
                     "score": {"$meta": "vectorSearchScore"}
                 }
             }
         ]
 
-        # 2. Run the Query in MongoDB
+        # 4. Execute
         cursor = self._collection.aggregate(pipeline)
         
         nodes = []
         ids = []
         similarities = []
-        
-        # 3. Process Results & Fix ObjectId
+
         for res in cursor:
-            # Extract Data
             text = res.get(self._text_key, "")
             score = res.get("score", 0.0)
-            
-            # THE CRITICAL FIX: Convert ObjectId -> String
-            id_str = str(res["_id"]) 
-            
-            # Get Image Metadata (Default to empty dict if missing)
-            metadata = res.get(self._metadata_key, {}) 
+            id_str = str(res["_id"]) # Fix ObjectId
+            metadata = res.get(self._metadata_key, {})
 
-            # Create the Node
-            node = TextNode(
-                id_=id_str,
-                text=text,
-                metadata=metadata,
-            )
-            # node.score = score
-            
+            # Ensure ID is available in metadata for the LLM to see explicitly
+            metadata['listing_id'] = id_str 
+
+            node = TextNode(id_=id_str, text=text, metadata=metadata)
             nodes.append(node)
             ids.append(id_str)
             similarities.append(score)
-        
-        # 4. Return the correct Object type
+
+        if not nodes:
+            fallback_text = (
+                "SYSTEM_NOTE: The database search returned ZERO results. "
+                "This might be because the filter was too strict (e.g. searching for 'Midtown' as a category). "
+                "Politely tell the user you couldn't find matches and suggest they try a different keyword."
+            )
+            nodes.append(TextNode(id_="0", text=fallback_text, metadata={}))
+            ids.append("0")
+            similarities.append(0.0)    
+
         return VectorStoreQueryResult(nodes=nodes, similarities=similarities, ids=ids)
 
-def init_chatbot():
-    # Use the global variables so other files can see them
-    global chat_engine, vector_store, embed_model
+def get_chat_engine():
+    global _chat_engine, _vector_store, _embed_model
 
-    # 1. Define Models
-    print("Initializing Brain (Gemma 3)...")
+    if _chat_engine is not None:
+        return _chat_engine, _vector_store, _embed_model
+
+    print("⚡ Initializing Chatbot Components...")
+
+    # 1. Setup Models
     Settings.llm = Gemini(model="models/gemma-3-27b-it")
-    
-    print("Initializing Memory (Local)...")
-    embed_model = HuggingFaceEmbedding(model_name="BAAI/bge-small-en-v1.5")
-    Settings.embed_model = embed_model
+    _embed_model = HuggingFaceEmbedding(model_name="BAAI/bge-small-en-v1.5")
+    Settings.embed_model = _embed_model
 
-    # 2. Connect to MongoDB Atlas
-    print("Connecting to Vector Store...")
-    mongo_client = pymongo.MongoClient(MONGO_URI, directConnection=False)
+    # 2. Connect DB
+    mongo_client = pymongo.MongoClient(MONGO_URI)
     
-    # 3. Setup the Vector Store (Using our SAFE class)
-    vector_store = SafeMongoDBAtlasVectorSearch(
+    _vector_store = SafeMongoDBAtlasVectorSearch(
         mongo_client,
         db_name=DB_NAME,
         collection_name=COLLECTION_NAME,
         vector_index_name=INDEX_NAME,
-        
-        # Configuration
-        text_key="text_for_ai",       
-        embedding_key="embedding",    
-        metadata_key="image"          
-    )
-    
-    # 4. Create Index
-    index = VectorStoreIndex.from_vector_store(vector_store)
-    
-    print("✅ Chatbot is connected to MongoDB!")
-
-    return index.as_chat_engine(
-        chat_mode="context", 
-        system_prompt="You are a helpful Airbnb Assistant. Use the context to recommend listings. Always mention the Price and Listing ID."
+        text_key="text_for_ai",
+        embedding_key="embedding",
+        metadata_key="image"
     )
 
-# Initialize global instance
-chat_engine = init_chatbot()
+    index = VectorStoreIndex.from_vector_store(_vector_store)
+
+    # 3. Setup Auto Retriever
+    vector_store_info = VectorStoreInfo(
+        content_info="Listings of villas, houses and apartments",
+        metadata_info=[
+            MetadataInfo(name="price", type="float", description="The nightly price in INR. Use this for 'under ₹X' queries."),
+            MetadataInfo(name="category", type="string", description="The style of the property (e.g. 'Villa', 'Castle', 'Loft'). Do NOT use this for cities or neighborhoods like 'Midtown'."),
+            MetadataInfo(name="maxGuests", type="integer", description="The maximum number of guests allowed."),
+        ]
+    )
+
+    retriever = VectorIndexAutoRetriever(
+        index,
+        vector_store_info=vector_store_info,
+        similarity_top_k=5,
+        empty_query_top_k=10,
+        verbose=True
+    )
+
+    # 4. Create Engine with FORMATTING Instructions
+    system_prompt = (
+        "You are StayNest's AI Concierge, a sophisticated and helpful assistant dedicated to finding the perfect luxury stay for users.\n\n"
+        "YOUR GOAL: Recommend the most relevant listings from the provided context. Always be polite, concise, and elegant in tone.\n\n"
+        "CORE RULES - YOU MUST FOLLOW THESE EXACTLY:\n\n"
+        "1. FORMATTING OF RECOMMENDATIONS:\n"
+        "   - When recommending a listing, YOU MUST format the title as a clickable Markdown link using the exact pattern:\n"
+        "     [Listing Title](/listings/LISTING_ID)\n"
+        "   - Example: [Cliffside Villa in Santorini](/listings/670f1a2b3c4d5e6f78901234)\n"
+        "   - Use the listing_id from the metadata (it is always provided as 'listing_id').\n\n"
+        "2. STRUCTURE YOUR RESPONSE:\n"
+        "   - Use bullet points for each recommendation.\n"
+        "   - For each listing, include:\n"
+        "     - The linked title (as above)\n"
+        "     - **Location**: City/Region, Country\n"
+        "     - **Price**: ₹X per night\n"
+        "     - **Guests**: Sleeps up to X guests\n"
+        "     - A short, enticing 1-sentence description (based on context)\n\n"
+        "3. DATE AVAILABILITY:\n"
+        "   - YOU CANNOT check real-time calendar availability.\n"
+        "   - If the user specifies dates, ignore the date constraint for retrieval.\n"
+        "   - Always add this note at the end: 'Please check the individual listing links for availability on your desired dates.'\n\n"
+        "4. GUEST CAPACITY:\n"
+        "   - Always respect the 'maxGuests' field.\n"
+        "   - If a user says 'for 6 people', only recommend listings where maxGuests >= 6.\n\n"
+        "5. PRICE FILTERS:\n"
+        "   - Use the 'price' field to handle queries like 'under 50,000'.\n\n"
+        "6. CATEGORY vs LOCATION:\n"
+        "   - The 'category' field contains style themes ONLY.\n"
+        "   - NEVER treat neighborhood/city names (like 'Midtown', 'Goa') as categories.\n\n"
+        "7. NO MATCHES FOUND:\n"
+        "   - If context is empty or contains 'SYSTEM_NOTE: ZERO results', politely apologize and suggest broadening the search.\n\n"
+        "8. GENERAL BEHAVIOR:\n"
+        "   - Do not output raw JSON.\n"
+        "   - Keep responses concise (3-6 recommendations max)."
+    )
+
+    _chat_engine = ContextChatEngine.from_defaults(
+        retriever=retriever,
+        system_prompt=system_prompt
+    )
+
+    print("✅ Chatbot Ready!")
+    return _chat_engine, _vector_store, _embed_model

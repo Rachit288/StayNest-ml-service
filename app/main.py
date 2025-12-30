@@ -1,82 +1,98 @@
 from fastapi import FastAPI, HTTPException
 from pydantic import BaseModel
 from typing import Optional, List
-
-# Import our two engines
-from app.recommender import RecommendationEngine
-from app.chatbot import chat_engine, vector_store, embed_model
 import traceback
+
+# Import the Lazy Loader Function
+from app.recommender import RecommendationEngine
+from app.chatbot import get_chat_engine # <--- Changed import
 
 app = FastAPI()
 
-rec_engine = RecommendationEngine(vector_store, embed_model)
+# Note: We initialize this inside the endpoints or a startup event
+# to prevent import-time crashes.
 
-# --- DATA MODELS ---
 class ChatRequest(BaseModel):
     message: str
-    
-class EmbeddingRequest(BaseModel):
-    text: str
+    page_context: Optional[str] = "general"
+    listing_id: Optional[str] = None
 
 class RecommendationRequest(BaseModel):
     listing_id: Optional[str] = None
     description: Optional[str] = None
-    
+
 class UserHistoryRequest(BaseModel):
     history_ids: List[str]
-
-# --- 3. ENDPOINTS ---
+    
+class EmbeddingRequest(BaseModel):
+    text: str
 
 @app.get("/")
 def home():
-    return {"status": "active", "services": ["recommender", "chatbot"]}
+    return {"status": "active"}
 
-# Endpoint 1: The ML Recommender (Math-based)
+@app.post("/chat")
+def chat_with_ai(payload: ChatRequest):
+    try:
+        # Lazy Load Here
+        chat_engine, _, _ = get_chat_engine()
+
+        print(f"📩 Chat: {payload.message} | Context: {payload.page_context}")
+
+        if payload.page_context == "listing" and payload.listing_id:
+            prompt = f"CONTEXT: User is viewing listing {payload.listing_id}. Answer relative to this if asked. \nQuery: {payload.message}"
+            response = chat_engine.chat(prompt)
+        elif payload.page_context == "booking":
+            prompt = f"CONTEXT: User is at checkout. Standard policy: Free cancel 48h. \nQuery: {payload.message}"
+            response = chat_engine.chat(prompt)
+        else:
+            response = chat_engine.chat(payload.message)
+        
+        return {"response": str(response)}
+
+    except Exception as e:
+        print("❌ Chat Error:")
+        traceback.print_exc()
+        raise HTTPException(status_code=500, detail=str(e))
+
 @app.post("/recommend")
 def recommend_listings(payload: RecommendationRequest):
     try:
+        # Lazy Load Here
+        _, vector_store, embed_model = get_chat_engine()
+        rec_engine = RecommendationEngine(vector_store, embed_model)
+
         results = []
         if payload.listing_id:
             results = rec_engine.recommend_by_id(payload.listing_id)
         elif payload.description:
             results = rec_engine.recommend_by_text(payload.description)
-        else:
-            raise HTTPException(status_code=400, detail="Provide listing_id or description")
+        
         return {"recommendations": results}
     except Exception as e:
-        # Graceful error handling
-        print("❌ REC ERROR:")
+        print("❌ Rec Error:")
         traceback.print_exc()
-        raise HTTPException(status_code=500, detail=str(e))
-
-# Endpoint 2: The AI Chatbot (LlamaIndex)
-@app.post("/chat")
-def chat_with_ai(payload: ChatRequest):
-    try:
-        # The engine handles context retrieval and LLM generation
-        response = chat_engine.chat(payload.message)
-        
-        # Return simple string to Node.js
-        return {"response": str(response)}
-    except Exception as e:
-        print("❌ CRITICAL ERROR IN CHATBOT:")
-        traceback.print_exc()
-        raise HTTPException(status_code=500, detail=str(e))
-    
-@app.post("/get-embedding")
-def get_embedding(payload: EmbeddingRequest):
-    try:
-        vector = embed_model.get_text_embedding(payload.text)
-        return {"embedding": vector} 
-    except Exception as e:
         raise HTTPException(status_code=500, detail=str(e))
 
 @app.post("/recommend-for-user")
 def recommend_for_user(payload: UserHistoryRequest):
     try:
+        # Lazy Load Here
+        _, vector_store, embed_model = get_chat_engine()
+        rec_engine = RecommendationEngine(vector_store, embed_model)
+        
         results = rec_engine.recommend_by_history(payload.history_ids)
         return {"recommendations": results}          
     except Exception as e:
-        print("❌ USER REC ERROR:")
+        print("❌ User Rec Error:")
         traceback.print_exc()
-        raise HTTPException(status_code=500, detail=str(e)) 
+        raise HTTPException(status_code=500, detail=str(e))
+
+@app.post("/get-embedding")
+def get_embedding(payload: EmbeddingRequest):
+    try:
+        _, _, embed_model = get_chat_engine()
+        vector = embed_model.get_text_embedding(payload.text)
+        return {"embedding": vector}
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=str(e))
