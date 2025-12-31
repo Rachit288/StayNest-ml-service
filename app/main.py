@@ -7,14 +7,6 @@ import uvicorn
 
 print("🚀 main.py import started")
 
-try:
-    from app.recommender import RecommendationEngine
-    from app.chatbot import get_chat_engine
-    print("✅ AI modules imported successfully")
-except Exception as e:
-    print("❌ AI module import failed:", e)
-    raise e
-
 app = FastAPI()
 
 # Note: We initialize this inside the endpoints or a startup event
@@ -42,6 +34,7 @@ def home():
 @app.post("/chat")
 def chat_with_ai(payload: ChatRequest):
     try:
+        from app.chatbot import get_chat_engine 
         # Lazy Load Here
         chat_engine, _, _ = get_chat_engine()
 
@@ -66,6 +59,8 @@ def chat_with_ai(payload: ChatRequest):
 @app.post("/recommend")
 def recommend_listings(payload: RecommendationRequest):
     try:
+        from app.chatbot import get_chat_engine  # ✅ LAZY
+        from app.recommender import RecommendationEngine  # ✅ LAZY
         # Lazy Load Here
         _, vector_store, embed_model = get_chat_engine()
         rec_engine = RecommendationEngine(vector_store, embed_model)
@@ -85,6 +80,8 @@ def recommend_listings(payload: RecommendationRequest):
 @app.post("/recommend-for-user")
 def recommend_for_user(payload: UserHistoryRequest):
     try:
+        from app.chatbot import get_chat_engine  # ✅ LAZY
+        from app.recommender import RecommendationEngine  # ✅ LAZY
         # Lazy Load Here
         _, vector_store, embed_model = get_chat_engine()
         rec_engine = RecommendationEngine(vector_store, embed_model)
@@ -99,6 +96,7 @@ def recommend_for_user(payload: UserHistoryRequest):
 @app.post("/get-embedding")
 def get_embedding(payload: EmbeddingRequest):
     try:
+        from app.chatbot import get_chat_engine  # ✅ LAZY
         _, _, embed_model = get_chat_engine()
         vector = embed_model.get_text_embedding(payload.text)
         return {"embedding": vector}
