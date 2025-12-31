@@ -34,9 +34,12 @@ def home():
 @app.post("/chat")
 def chat_with_ai(payload: ChatRequest):
     try:
+        print("➡️ /chat hit")
         from app.chatbot import get_chat_engine 
+        print("✅ chatbot import done")
         # Lazy Load Here
         chat_engine, _, _ = get_chat_engine()
+        print("✅ chat engine loaded")
 
         print(f"📩 Chat: {payload.message} | Context: {payload.page_context}")
 
@@ -49,6 +52,7 @@ def chat_with_ai(payload: ChatRequest):
         else:
             response = chat_engine.chat(payload.message)
         
+        print("✅ response generated")
         return {"response": str(response)}
 
     except Exception as e:
