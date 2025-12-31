@@ -5,7 +5,7 @@ from llama_index.core import VectorStoreIndex, Settings
 from llama_index.core.schema import TextNode
 from llama_index.vector_stores.mongodb import MongoDBAtlasVectorSearch
 from llama_index.llms.google_genai import GoogleGenAI
-from llama_index.embeddings.google_genai import GoogleGenAIEmbedding
+from llama_index.embeddings.huggingface import HuggingFaceInferenceAPIEmbedding
 from llama_index.core.vector_stores.types import VectorStoreQuery, VectorStoreQueryResult
 from llama_index.core.retrievers import VectorIndexAutoRetriever
 from llama_index.core.vector_stores import MetadataInfo, VectorStoreInfo
@@ -19,6 +19,7 @@ load_dotenv()
 
 # CONFIGURATION
 MONGO_URI = os.getenv("MONGO_ATLAS_URL")
+HF_TOKEN = os.getenv("HUGGING_FACE_TOKEN")
 DB_NAME = "test"
 COLLECTION_NAME = "listings"
 INDEX_NAME = "vector_index"
@@ -111,7 +112,12 @@ def get_chat_engine():
 
     # 1. Setup Models
     Settings.llm = GoogleGenAI(model="models/gemma-3-27b-it")
-    _embed_model = GoogleGenAIEmbedding(model_name="models/text-embedding-004")
+    
+    print("🌐 Connecting to Hugging Face Inference API...")
+    _embed_model = HuggingFaceInferenceAPIEmbedding(
+        model_name="BAAI/bge-small-en-v1.5",
+        token=HF_TOKEN
+    )
     Settings.embed_model = _embed_model
 
     # 2. Connect DB
