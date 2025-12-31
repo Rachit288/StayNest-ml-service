@@ -5,9 +5,15 @@ import traceback
 import os
 import uvicorn
 
-# Import the Lazy Loader Function
-from app.recommender import RecommendationEngine
-from app.chatbot import get_chat_engine # <--- Changed import
+print("🚀 main.py import started")
+
+try:
+    from app.recommender import RecommendationEngine
+    from app.chatbot import get_chat_engine
+    print("✅ AI modules imported successfully")
+except Exception as e:
+    print("❌ AI module import failed:", e)
+    raise e
 
 app = FastAPI()
 
