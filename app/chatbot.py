@@ -15,11 +15,14 @@ from llama_index.core.chat_engine import ContextChatEngine
 import warnings
 warnings.filterwarnings("ignore", category=FutureWarning)
 
+print("🚀 [CHATBOT] chatbot.py import started")
+
 load_dotenv()
 
 # CONFIGURATION
 MONGO_URI = os.getenv("MONGO_ATLAS_URL")
 HF_TOKEN = os.getenv("HUGGING_FACE_TOKEN")
+
 DB_NAME = "test"
 COLLECTION_NAME = "listings"
 INDEX_NAME = "vector_index"
@@ -29,12 +32,18 @@ _chat_engine = None
 _vector_store = None
 _embed_model = None
 
+def is_ready():
+    ready = _chat_engine is not None
+    print(f"🩺 [CHATBOT] is_ready = {ready}")
+    return ready
+
 class SafeMongoDBAtlasVectorSearch(MongoDBAtlasVectorSearch):
     """
     Fixes ObjectId conversion and adds Metadata Filtering support.
     """
     def _query(self, query: VectorStoreQuery, **kwargs) -> VectorStoreQueryResult:
-        # 1. Build Params
+        print("🔍 [VECTOR] Running MongoDB vector search")
+
         params = {
             "index": self._vector_index_name,
             "path": self._embedding_key,
@@ -100,19 +109,21 @@ class SafeMongoDBAtlasVectorSearch(MongoDBAtlasVectorSearch):
             ids.append("0")
             similarities.append(0.0)    
 
+        print(f"✅ [VECTOR] Retrieved {len(nodes)} nodes")
         return VectorStoreQueryResult(nodes=nodes, similarities=similarities, ids=ids)
 
 def get_chat_engine():
     global _chat_engine, _vector_store, _embed_model
 
     if _chat_engine is not None:
+        print("♻️ [CHATBOT] Returning cached chat engine")
         return _chat_engine, _vector_store, _embed_model
 
-    print("⚡ Initializing Chatbot Components...")
+    print("⚡ [CHATBOT] Initializing chatbot components")
 
-    # 1. Setup Models
+    print("🧠 [CHATBOT] Initializing LLM (Gemma)")
     Settings.llm = GoogleGenAI(model="models/gemma-3-27b-it")
-    
+
     print("🌐 Connecting to Hugging Face Inference API...")
     _embed_model = HuggingFaceInferenceAPIEmbedding(
         model_name="BAAI/bge-small-en-v1.5",
@@ -120,7 +131,7 @@ def get_chat_engine():
     )
     Settings.embed_model = _embed_model
 
-    # 2. Connect DB
+    print("🗄️ [CHATBOT] Connecting to MongoDB Atlas")
     mongo_client = pymongo.MongoClient(MONGO_URI)
     
     _vector_store = SafeMongoDBAtlasVectorSearch(
@@ -133,9 +144,10 @@ def get_chat_engine():
         metadata_key="image"
     )
 
+    print("📚 [CHATBOT] Building VectorStoreIndex")
     index = VectorStoreIndex.from_vector_store(_vector_store)
 
-    # 3. Setup Auto Retriever
+    print("🔎 [CHATBOT] Creating retriever")
     vector_store_info = VectorStoreInfo(
         content_info="Listings of villas, houses and apartments",
         metadata_info=[

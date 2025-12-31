@@ -4,13 +4,33 @@ from typing import Optional, List
 import traceback
 import os
 import uvicorn
+import asyncio
+import threading
+from contextlib import asynccontextmanager
 
 print("🚀 main.py import started")
 
-app = FastAPI()
+@asynccontextmanager
+async def lifespan(app: FastAPI):
+    print("🟢 [LIFESPAN] Application startup")
 
-# Note: We initialize this inside the endpoints or a startup event
-# to prevent import-time crashes.
+    def warmup():
+        try:
+            print("🔥 [LIFESPAN] Warming up AI components...")
+            from app.chatbot import get_chat_engine
+            get_chat_engine()
+            print("✅ [LIFESPAN] AI warmup complete")
+        except Exception as e:
+            print("❌ [LIFESPAN] Warmup failed")
+            traceback.print_exc()
+
+    threading.Thread(target=warmup, daemon=True).start()
+
+    yield  # --- application is running ---
+
+    print("🔴 [LIFESPAN] Application shutdown")
+
+app = FastAPI(lifespan=lifespan)
 
 class ChatRequest(BaseModel):
     message: str
@@ -31,84 +51,154 @@ class EmbeddingRequest(BaseModel):
 def home():
     return {"status": "active"}
 
-@app.post("/chat")
-def chat_with_ai(payload: ChatRequest):
-    try:
-        print("➡️ /chat hit")
-        from app.chatbot import get_chat_engine 
-        print("✅ chatbot import done")
-        # Lazy Load Here
-        chat_engine, _, _ = get_chat_engine()
-        print("✅ chat engine loaded")
+@app.get("/health")
+def health():
+    print("🩺 [MAIN] /health hit")
+    from app.chatbot import is_ready
+    return {
+        "status": "ok",
+        "ai_ready": is_ready()
+    }
 
-        print(f"📩 Chat: {payload.message} | Context: {payload.page_context}")
+@app.post("/chat")
+async def chat_with_ai(payload: ChatRequest):
+    print("➡️ [CHAT] Request received")
+
+    try:
+        from app.chatbot import get_chat_engine
+        print("📦 [CHAT] Imported get_chat_engine")
+
+        loop = asyncio.get_running_loop()
+
+        print("⏳ [CHAT] Fetching chat engine (cached or init)")
+        chat_engine, _, _ = await loop.run_in_executor(
+            None, get_chat_engine
+        )
+        print("✅ [CHAT] Chat engine ready")
 
         if payload.page_context == "listing" and payload.listing_id:
-            prompt = f"CONTEXT: User is viewing listing {payload.listing_id}. Answer relative to this if asked. \nQuery: {payload.message}"
-            response = chat_engine.chat(prompt)
+            prompt = f"Listing {payload.listing_id}: {payload.message}"
         elif payload.page_context == "booking":
-            prompt = f"CONTEXT: User is at checkout. Standard policy: Free cancel 48h. \nQuery: {payload.message}"
-            response = chat_engine.chat(prompt)
+            prompt = f"Booking context: {payload.message}"
         else:
-            response = chat_engine.chat(payload.message)
-        
-        print("✅ response generated")
+            prompt = payload.message
+
+        print("🧠 [CHAT] Sending prompt to LLM")
+        response = await loop.run_in_executor(
+            None, lambda: chat_engine.chat(prompt)
+        )
+
+        print("✅ [CHAT] Response generated")
         return {"response": str(response)}
 
     except Exception as e:
-        print("❌ Chat Error:")
+        print("❌ [CHAT] Error occurred")
         traceback.print_exc()
         raise HTTPException(status_code=500, detail=str(e))
 
+
 @app.post("/recommend")
-def recommend_listings(payload: RecommendationRequest):
+async def recommend_listings(payload: RecommendationRequest):
+    print("➡️ [RECOMMEND] Request received")
+
     try:
-        from app.chatbot import get_chat_engine  # ✅ LAZY
-        from app.recommender import RecommendationEngine  # ✅ LAZY
-        # Lazy Load Here
-        _, vector_store, embed_model = get_chat_engine()
+        from app.chatbot import get_chat_engine
+        from app.recommender import RecommendationEngine
+        print("📦 [RECOMMEND] Imports done")
+
+        loop = asyncio.get_running_loop()
+
+        print("⏳ [RECOMMEND] Getting engine + models")
+        _, vector_store, embed_model = await loop.run_in_executor(
+            None, get_chat_engine
+        )
+
+        print("🛠️ [RECOMMEND] Creating RecommendationEngine")
         rec_engine = RecommendationEngine(vector_store, embed_model)
 
-        results = []
         if payload.listing_id:
-            results = rec_engine.recommend_by_id(payload.listing_id)
+            print("🔎 [RECOMMEND] Recommending by listing_id")
+            results = await loop.run_in_executor(
+                None, lambda: rec_engine.recommend_by_id(payload.listing_id)
+            )
         elif payload.description:
-            results = rec_engine.recommend_by_text(payload.description)
-        
+            print("🔎 [RECOMMEND] Recommending by text")
+            results = await loop.run_in_executor(
+                None, lambda: rec_engine.recommend_by_text(payload.description)
+            )
+        else:
+            print("⚠️ [RECOMMEND] Empty payload")
+            results = []
+
+        print(f"✅ [RECOMMEND] Returned {len(results)} results")
         return {"recommendations": results}
+
     except Exception as e:
-        print("❌ Rec Error:")
+        print("❌ [RECOMMEND] Error occurred")
         traceback.print_exc()
         raise HTTPException(status_code=500, detail=str(e))
 
 @app.post("/recommend-for-user")
-def recommend_for_user(payload: UserHistoryRequest):
+async def recommend_for_user(payload: UserHistoryRequest):
+    print("➡️ [USER-REC] Request received")
+
     try:
-        from app.chatbot import get_chat_engine  # ✅ LAZY
-        from app.recommender import RecommendationEngine  # ✅ LAZY
-        # Lazy Load Here
-        _, vector_store, embed_model = get_chat_engine()
+        from app.chatbot import get_chat_engine
+        from app.recommender import RecommendationEngine
+        print("📦 [USER-REC] Imports done")
+
+        loop = asyncio.get_running_loop()
+
+        print("⏳ [USER-REC] Loading engine")
+        _, vector_store, embed_model = await loop.run_in_executor(
+            None, get_chat_engine
+        )
+
         rec_engine = RecommendationEngine(vector_store, embed_model)
-        
-        results = rec_engine.recommend_by_history(payload.history_ids)
-        return {"recommendations": results}          
+
+        print("📊 [USER-REC] Computing recommendations")
+        results = await loop.run_in_executor(
+            None, lambda: rec_engine.recommend_by_history(payload.history_ids)
+        )
+
+        print(f"✅ [USER-REC] Returned {len(results)} results")
+        return {"recommendations": results}
+
     except Exception as e:
-        print("❌ User Rec Error:")
+        print("❌ [USER-REC] Error occurred")
         traceback.print_exc()
         raise HTTPException(status_code=500, detail=str(e))
 
 @app.post("/get-embedding")
-def get_embedding(payload: EmbeddingRequest):
+async def get_embedding(payload: EmbeddingRequest):
+    print("➡️ [EMBED] Request received")
+
     try:
-        from app.chatbot import get_chat_engine  # ✅ LAZY
-        _, _, embed_model = get_chat_engine()
-        vector = embed_model.get_text_embedding(payload.text)
+        from app.chatbot import get_chat_engine
+
+        loop = asyncio.get_running_loop()
+
+        print("⏳ [EMBED] Getting embedding model")
+        _, _, embed_model = await loop.run_in_executor(
+            None, get_chat_engine
+        )
+
+        print("🧮 [EMBED] Generating embedding")
+        vector = await loop.run_in_executor(
+            None, lambda: embed_model.get_text_embedding(payload.text)
+        )
+
+        print(f"✅ [EMBED] Generated vector of length {len(vector)}")
         return {"embedding": vector}
+
     except Exception as e:
+        print("❌ [EMBED] Error occurred")
+        traceback.print_exc()
         raise HTTPException(status_code=500, detail=str(e))
     
 if __name__ == "__main__":
     port = int(os.environ.get("PORT", 8000))
+    print(f"🚀 [MAIN] Starting Uvicorn on port {port}")
     uvicorn.run(
         "app.main:app",
         host="0.0.0.0",
