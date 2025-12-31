@@ -10,6 +10,7 @@ from llama_index.core.vector_stores.types import VectorStoreQuery, VectorStoreQu
 from llama_index.core.retrievers import VectorIndexAutoRetriever
 from llama_index.core.vector_stores import MetadataInfo, VectorStoreInfo
 from llama_index.core.chat_engine import ContextChatEngine
+import time
 
 # Suppress warnings
 import warnings
@@ -123,6 +124,7 @@ def get_chat_engine():
 
     print("🧠 [CHATBOT] Initializing LLM (Gemma)")
     Settings.llm = GoogleGenAI(model="models/gemma-3-27b-it")
+    print("🧠 [CHATBOT] LLM initialized")
 
     print("🌐 Connecting to Hugging Face Inference API...")
     _embed_model = HuggingFaceInferenceAPIEmbedding(
@@ -130,9 +132,15 @@ def get_chat_engine():
         token=HF_TOKEN
     )
     Settings.embed_model = _embed_model
+    print("🌐 [CHATBOT] Embedding model loaded — first call may still be slow")
 
     print("🗄️ [CHATBOT] Connecting to MongoDB Atlas")
     mongo_client = pymongo.MongoClient(MONGO_URI)
+    try:
+        mongo_client.admin.command('ping')
+        print("🗄️ [CHATBOT] MongoDB ping OK")
+    except Exception as e:
+        print("⚠️ [CHATBOT] MongoDB ping failed", str(e))
     
     _vector_store = SafeMongoDBAtlasVectorSearch(
         mongo_client,
@@ -207,5 +215,5 @@ def get_chat_engine():
         system_prompt=system_prompt
     )
 
-    print("✅ Chatbot Ready!")
+    print(f"✅ [CHATBOT] Engine fully initialized at {time.strftime('%Y-%m-%d %H:%M:%S')}")
     return _chat_engine, _vector_store, _embed_model

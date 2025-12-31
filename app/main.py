@@ -14,17 +14,16 @@ print("🚀 main.py import started")
 async def lifespan(app: FastAPI):
     print("🟢 [LIFESPAN] Application startup")
 
-    def warmup():
-        try:
-            print("🔥 [LIFESPAN] Warming up AI components...")
-            from app.chatbot import get_chat_engine
-            get_chat_engine()
-            print("✅ [LIFESPAN] AI warmup complete")
-        except Exception as e:
-            print("❌ [LIFESPAN] Warmup failed")
-            traceback.print_exc()
-
-    threading.Thread(target=warmup, daemon=True).start()
+    # Synchronous warmup — blocks until finished or fails loudly
+    try:
+        print("🔥 [LIFESPAN] Warming up AI components (synchronous)...")
+        from app.chatbot import get_chat_engine
+        engine, vs, emb = get_chat_engine()  # this should now complete before proceeding
+        print("✅ [LIFESPAN] AI warmup complete")
+    except Exception as e:
+        print("❌ [LIFESPAN] Warmup failed — service will still start but first requests may fail")
+        traceback.print_exc()
+        # We don't raise → we want the service to stay alive even if warmup fails
 
     yield  # --- application is running ---
 
@@ -54,10 +53,16 @@ def home():
 @app.get("/health")
 def health():
     print("🩺 [MAIN] /health hit")
-    from app.chatbot import is_ready
+    try:
+        from app.chatbot import is_ready, _chat_engine  # import only when needed
+        ready = is_ready()
+    except Exception:
+        ready = False  # fallback — don't crash health check
+
     return {
         "status": "ok",
-        "ai_ready": is_ready()
+        "ai_ready": ready,
+        "globals_set": _chat_engine is not None if '_chat_engine' in globals() else False
     }
 
 @app.post("/chat")
@@ -70,10 +75,8 @@ async def chat_with_ai(payload: ChatRequest):
 
         loop = asyncio.get_running_loop()
 
-        print("⏳ [CHAT] Fetching chat engine (cached or init)")
-        chat_engine, _, _ = await loop.run_in_executor(
-            None, get_chat_engine
-        )
+        print("⏳ [CHAT] Fetching chat engine (should be already warmed)")
+        chat_engine, _, _ = await loop.run_in_executor(None, get_chat_engine)
         print("✅ [CHAT] Chat engine ready")
 
         if payload.page_context == "listing" and payload.listing_id:
@@ -197,11 +200,12 @@ async def get_embedding(payload: EmbeddingRequest):
         raise HTTPException(status_code=500, detail=str(e))
     
 if __name__ == "__main__":
+    # This block is now only used for local development
     port = int(os.environ.get("PORT", 8000))
-    print(f"🚀 [MAIN] Starting Uvicorn on port {port}")
+    print(f"🚀 [MAIN] Starting Uvicorn locally on port {port}")
     uvicorn.run(
         "app.main:app",
         host="0.0.0.0",
         port=port,
-        reload=False
+        reload=True   # better for local dev
     )
