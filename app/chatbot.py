@@ -5,7 +5,7 @@ from llama_index.core import VectorStoreIndex, Settings
 from llama_index.core.schema import TextNode
 from llama_index.vector_stores.mongodb import MongoDBAtlasVectorSearch
 from llama_index.llms.google_genai import GoogleGenAI
-from llama_index.embeddings.huggingface import HuggingFaceEmbedding
+from llama_index.embeddings.google_genai import GoogleGenAIEmbedding
 from llama_index.core.vector_stores.types import VectorStoreQuery, VectorStoreQueryResult
 from llama_index.core.retrievers import VectorIndexAutoRetriever
 from llama_index.core.vector_stores import MetadataInfo, VectorStoreInfo
@@ -111,7 +111,7 @@ def get_chat_engine():
 
     # 1. Setup Models
     Settings.llm = GoogleGenAI(model="models/gemma-3-27b-it")
-    _embed_model = HuggingFaceEmbedding(model_name="BAAI/bge-small-en-v1.5")
+    _embed_model = GoogleGenAIEmbedding(model_name="models/text-embedding-004")
     Settings.embed_model = _embed_model
 
     # 2. Connect DB
