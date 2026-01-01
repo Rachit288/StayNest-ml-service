@@ -123,8 +123,8 @@ def get_chat_engine():
 
     print("⚡ [CHATBOT] Initializing chatbot components")
 
-    print("🧠 [CHATBOT] Initializing LLM (Gemma)")
-    Settings.llm = GoogleGenAI(model="models/gemma-3-27b-it")
+    print("🧠 [CHATBOT] Initializing LLM (Gemini)")
+    Settings.llm = GoogleGenAI(model="models/gemini-2.5-flash")
     print("🧠 [CHATBOT] LLM initialized")
 
     print("🌐 Connecting to Google GenAI Embeddings...")

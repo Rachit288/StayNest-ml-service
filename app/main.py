@@ -5,8 +5,35 @@ import traceback
 import os
 import uvicorn
 import asyncio
+import logging
+from contextlib import asynccontextmanager
 
-print("🚀 main.py import started")
+import nest_asyncio
+nest_asyncio.apply()
+
+from app import chatbot
+
+logging.basicConfig(level=logging.INFO)
+logger = logging.getLogger(__name__)
+
+@asynccontextmanager
+async def lifespan(app: FastAPI):
+    """
+    Lifespan events: Code before yield runs on startup.
+    Code after yield runs on shutdown.
+    """
+    logger.info("🚀 [MAIN] Starting up... Initializing Chat Engine")
+    try:
+        # Initialize the singleton engine once on startup
+        chatbot.get_chat_engine()
+        logger.info("✅ [MAIN] Chat Engine ready!")
+    except Exception as e:
+        logger.error(f"❌ [MAIN] Startup failed: {e}")
+    
+    yield  # The application runs here
+    
+    # (Optional) Shutdown logic goes here
+    logger.info("🛑 [MAIN] Shutting down...")
 
 app = FastAPI()
 
@@ -44,40 +71,22 @@ def health():
     }
 
 @app.post("/chat")
-async def chat_with_ai(payload: ChatRequest):
-    print("➡️ [CHAT] Request received")
+async def chat_with_ai(request: ChatRequest):
+    logger.info(f"➡️ [CHAT] Request: {request.message}")
 
     try:
-        from app import chatbot
-
-        if chatbot._chat_engine is None:
-            print("⏳ [CHAT] Initializing chat engine...")
-            chatbot.safe_init_chat_engine(timeout=30)
-
-        if chatbot._chat_engine is None:
-            return {
-                "status": "warming_up",
-                "message": "AI is warming up. Try again in 30 seconds."
-            }
-
-        loop = asyncio.get_running_loop()
-
-        prompt = payload.message
-        if payload.page_context == "listing" and payload.listing_id:
-            prompt = f"Listing {payload.listing_id}: {payload.message}"
-
-        print("🧠 [CHAT] Sending prompt to LLM")
-        response = await loop.run_in_executor(
-            None, lambda: chatbot._chat_engine.chat(prompt)
-        )
-
-        print("✅ [CHAT] Response generated")
+        # 1. Get the singleton engine
+        chat_engine, vector_store, embed_model = chatbot.get_chat_engine()
+        
+        # 2. Query the engine
+        response = chat_engine.chat(request.message)
+        
+        logger.info("✅ [CHAT] Response generated")
         return {"response": str(response)}
 
-    except Exception:
-        print("❌ [CHAT] Error")
-        traceback.print_exc()
-        raise HTTPException(status_code=500, detail="Chat failed")
+    except Exception as e:
+        logger.error(f"❌ [CHAT] Error: {e}")
+        raise HTTPException(status_code=500, detail=str(e))
 
 
 @app.post("/recommend")

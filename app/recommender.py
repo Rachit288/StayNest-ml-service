@@ -23,11 +23,11 @@ class RecommendationEngine:
             print("❌ [RECOMMENDER] Invalid ObjectId", e)
             return []
 
-        if not listing or "embedding" not in listing:
+        if not listing or "embedding_google" not in listing:
             print("⚠️ [RECOMMENDER] Listing not found or missing embedding")
             return []
 
-        return self._perform_search(listing["embedding"], top_k, exclude_ids=[listing_id])
+        return self._perform_search(listing["embedding_google"], top_k, exclude_ids=[listing_id])
 
     def recommend_by_text(self, description: str, top_k: int = 5) -> List[Dict]:        
         print("✍️ [RECOMMENDER] recommend_by_text")
@@ -43,7 +43,7 @@ class RecommendationEngine:
             return []
 
         docs = list(self.vector_store._collection.find({"_id": {"$in": object_ids}}))
-        vectors = [d["embedding"] for d in docs if "embedding" in d]
+        vectors = [d["embedding_google"] for d in docs if "embedding_google" in d]
 
         if not vectors:
             print("⚠️ [RECOMMENDER] No embeddings found")
