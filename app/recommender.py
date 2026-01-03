@@ -37,7 +37,12 @@ class RecommendationEngine:
             print("⚠️ [RECOMMENDER] Listing not found or missing embedding")
             return []
 
-        return self._perform_search(listing["embedding_google"], top_k, exclude_ids=[listing_id], exclude_owner=user_id)
+        return self._perform_search(
+            listing["embedding_google"], 
+            top_k, 
+            exclude_ids=[listing_id], 
+            exclude_owner=user_id
+        )
 
     def recommend_by_text(self, description: str, top_k: int = 5, user_id: str = None) -> List[Dict]:        
         print("✍️ [RECOMMENDER] recommend_by_text")
@@ -60,9 +65,20 @@ class RecommendationEngine:
             return []
 
         avg_vector = np.mean(vectors, axis=0).tolist()
-        return self._perform_search(avg_vector, top_k, exclude_ids=listing_ids, exclude_owner=user_id)        
+        return self._perform_search(
+            avg_vector, 
+            top_k, 
+            exclude_ids=listing_ids, 
+            exclude_owner=user_id
+        )
 
-    def _perform_search(self, query_vector: List[float], top_k: int, exclude_ids: List[str] = [], exclude_owner: str = None) -> List[Dict]:        
+    def _perform_search(
+        self, 
+        query_vector: List[float], 
+        top_k: int, 
+        exclude_ids: List[str] = None, 
+        exclude_owner: str = None
+    ) -> List[Dict]:        
         print("🔍 [RECOMMENDER] Performing vector search")
 
         if exclude_ids is None:
@@ -70,14 +86,26 @@ class RecommendationEngine:
 
         filters_list = []
 
+        # CRITICAL: Always exclude owner's listings (as string for MetadataFilter)
         if exclude_owner:
-            filters_list.append(
-                MetadataFilter(key="owner", value=str(exclude_owner), operator=FilterOperator.NE)
-            )
+            # Validate it's a proper ObjectId format
+            if isinstance(exclude_owner, str) and len(exclude_owner) == 24:
+                filters_list.append(
+                    MetadataFilter(
+                        key="owner", 
+                        value=exclude_owner,  # Keep as string
+                        operator=FilterOperator.NE
+                    )
+                )
+                print(f"🚫 [RECOMMENDER] Excluding owner: {exclude_owner}")
+            else:
+                print(f"⚠️ [RECOMMENDER] Invalid owner format: {exclude_owner}")
 
         llama_filters = MetadataFilters(filters=filters_list) if filters_list else None
 
-        fetch_k = 100
+        # Fetch more candidates to account for excluded items
+        # Increase fetch_k significantly to ensure we get enough non-owner results
+        fetch_k = max(top_k * 20, 100)  # At least 100, or 20x the requested amount
 
         query = VectorStoreQuery(
             query_embedding=query_vector,
@@ -87,6 +115,7 @@ class RecommendationEngine:
 
         try:
             result = self.vector_store.query(query)
+            print(f"📊 [RECOMMENDER] Vector search returned {len(result.nodes)} candidates")
         except Exception as e:
             print(f"❌ [RECOMMENDER] Query failed: {e}")
             traceback.print_exc()
@@ -94,41 +123,39 @@ class RecommendationEngine:
 
         recommendations = []
         
-        # 1. First Pass: Try to find strictly new items
+        # Process results with strict filtering
         for i, node in enumerate(result.nodes):
+            # Skip items in exclude_ids list
             if node.id_ in exclude_ids:
-                continue # Skip seen items
-
-            # Manual Owner Check (Safety)
-            node_owner = node.metadata.get("owner")
-            if exclude_owner and node_owner and str(node_owner) == str(exclude_owner):
+                print(f"⏭️ [RECOMMENDER] Skipping excluded ID: {node.id_}")
                 continue
 
+            # DOUBLE-CHECK: Manual Owner verification (defense in depth)
+            node_owner = node.metadata.get("owner")
+            if exclude_owner and node_owner:
+                # Normalize both to string for comparison
+                node_owner_str = str(node_owner)
+                exclude_owner_str = str(exclude_owner)
+                
+                if node_owner_str == exclude_owner_str:
+                    print(f"⚠️ [RECOMMENDER] SAFETY CHECK: Blocked own listing {node.id_}")
+                    continue
+
+            # Add valid recommendation
             self._add_node_to_list(node, result.similarities[i], recommendations)
+            
+            # Stop when we have enough
             if len(recommendations) >= top_k:
                 break
 
-        # 2. Fallback: If we have ZERO or very few results, relax the history filter.
-        # It's better to show a "Recently Viewed" favorite than an empty screen.
-        if len(recommendations) < top_k:
-            print(f"⚠️ [RECOMMENDER] Only found {len(recommendations)} new items. Filling with high-scoring history items.")
-            
-            for i, node in enumerate(result.nodes):
-                if len(recommendations) >= top_k: break
-                
-                # Check if we already added this node in the first pass
-                is_already_added = any(r["id"] == node.id_ for r in recommendations)
-                if is_already_added: continue
+        # Log results
+        if len(recommendations) == 0:
+            print("❌ [RECOMMENDER] WARNING: No recommendations found after filtering!")
+        elif len(recommendations) < top_k:
+            print(f"⚠️ [RECOMMENDER] Only found {len(recommendations)}/{top_k} recommendations")
+        else:
+            print(f"✅ [RECOMMENDER] Returning {len(recommendations)} recommendations")
 
-                # STILL enforce the Owner check (Never show own listings)
-                node_owner = node.metadata.get("owner")
-                if exclude_owner and node_owner and str(node_owner) == str(exclude_owner):
-                    continue
-                
-                # Add it, but maybe mark it? (Optional)
-                self._add_node_to_list(node, result.similarities[i], recommendations)
-
-        print(f"✅ [RECOMMENDER] Returning {len(recommendations)} results")
         return recommendations
 
     def _add_node_to_list(self, node, score, list_ref):
@@ -137,10 +164,15 @@ class RecommendationEngine:
         if not title and node.text:
             title = node.text.split("\n")[0][:50]
         
-        list_ref.append({
+        recommendation = {
             "id": node.id_,
             "title": title or "Untitled Listing",
             "image": node.metadata.get("url", ""), 
             "location": node.metadata.get("location", "Unknown"),
-            "match_score": f"{score:.2f}"
-        })
+            "match_score": f"{score:.2f}",
+            "price": node.metadata.get("price", "N/A"),
+            "maxGuests": node.metadata.get("maxGuests", "N/A"),
+        }
+        
+        list_ref.append(recommendation)
+        print(f"✅ [RECOMMENDER] Added: {recommendation['title']} (score: {score:.2f})")

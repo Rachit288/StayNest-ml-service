@@ -7,6 +7,7 @@ import uvicorn
 import asyncio
 import logging
 from contextlib import asynccontextmanager
+from llama_index.core import Settings
 
 import nest_asyncio
 nest_asyncio.apply()
@@ -27,14 +28,12 @@ async def lifespan(app: FastAPI):
     Lifespan events: Code before yield runs on startup.
     Code after yield runs on shutdown.
     """
-    logger.info("🚀 [MAIN] Starting up... Initializing Chat Engine")
+    logger.info("[MAIN] Starting up — warming up chatbot globals")
     try:
-        # Initialize the singleton engine once on startup
-        chatbot.get_chat_engine()
-        logger.info("✅ [MAIN] Chat Engine ready!")
+        chatbot.init_globals()
+        logger.info("[MAIN] Globals ready")
     except Exception as e:
-        logger.error(f"❌ [MAIN] Startup failed: {e}")
-    
+        logger.error(f"[MAIN] Startup failed: {e}")
     yield  # The application runs here
     
     # (Optional) Shutdown logic goes here
@@ -67,7 +66,7 @@ def home():
 def health():
     try:
         from app import chatbot
-        ready = chatbot._chat_engine is not None
+        ready = chatbot._index is not None
     except Exception:
         ready = False
 
@@ -81,56 +80,107 @@ def health():
 async def chat_with_ai(request: ChatRequest):    
     target_listing_id = request.listing_id
     user_id = request.user_id
-    message = request.message.lower()
+    message = request.message
 
     logger.info(f"➡️ [CHAT] Request: {request.message} | Listing: {target_listing_id} | User: {user_id}")
 
     try:
-        is_recommendation_intent = any(
-            kw in message
-            for kw in ["recommend", "suggest", "find me", "show me", "listings under", "cheaper", "better", "alternatives", "similar"]
-        )
-        user_message = request.message
+        chatbot.init_globals()  # idempotent
 
-        full_prompt = chatbot.SYSTEM_PROMPT + "\n\n"
+        user_message = request.message.strip()
 
-        if target_listing_id and not is_recommendation_intent:
-
-            context_text = chatbot.get_listing_context(target_listing_id)
+        # Check if this is a listing-specific query
+        if target_listing_id:
+            # Get specific listing context
+            ctx = chatbot.get_listing_context(target_listing_id)
+            if not ctx:
+                raise HTTPException(404, "Listing not found")
             
-            if not context_text:
-                return {"response": "Sorry, I couldn't find that listing. Please try again or ask about general recommendations."}
-            
-            full_prompt += (
-                f"CONTEXT: The user is asking about this specific listing:\n"
-                f"\"\"\"\n{context_text}\n\"\"\"\n\n"
-                f"USER QUESTION: {request.message}\n"
-                f"INSTRUCTION: Answer only using the information in the CONTEXT above. "
-                f"Do NOT recommend other listings. If the answer is not in the context, "
-                f"politely say you don't have that information."
+            # Build enhanced prompt for listing-specific questions
+            full_prompt = (
+                f"You are StayNest's AI Concierge. Answer questions about this specific listing concisely.\n\n"
+                f"LISTING DETAILS:\n{ctx}\n\n"
+                f"USER QUESTION: {user_message}\n\n"
+                f"INSTRUCTIONS:\n"
+                f"- Answer the question directly based on the listing details above\n"
+                f"- For yes/no questions, start with Yes or No, then briefly explain\n"
+                f"- Don't repeat the full listing description unless asked\n"
+                f"- If the information isn't in the listing details, say so politely\n"
+                f"- Keep responses brief and conversational"
             )
-
-            chat_engine = chatbot.get_listing_specific_chat()
-        else:
-            chat_engine, _, _ = chatbot.get_chat_engine(user_id=user_id)
-
-            if target_listing_id and is_recommendation_intent:
-                context_text = chatbot.get_listing_context(target_listing_id)
-                if context_text:
-                    full_prompt += (
-                        f"The user is currently viewing this listing (can be used as reference):\n"
-                        f"\"\"\"\n{context_text[:800]}...\n\"\"\"\n\n"
-                    )
-
-            full_prompt += user_message        
+            
+            response = await Settings.llm.acomplete(full_prompt)
+            return {"response": response.text.strip()}
         
-        response = chat_engine.chat(full_prompt)
-        logger.info("✅ [CHAT] Response generated")
+        else:
+            # General search - use chat engine with retriever
+            chat_engine, _, _ = chatbot.create_chat_engine(
+                user_id=user_id, 
+                user_message=user_message
+            )
+            
+            # Retrieve relevant documents first
+            retriever = chat_engine._retriever
+            retrieved_nodes = await asyncio.get_event_loop().run_in_executor(
+                None, 
+                lambda: retriever.retrieve(user_message)
+            )
+            
+            logger.info(f"📚 [CHAT] Retrieved {len(retrieved_nodes)} nodes from vector search")
+            
+            # Check if we got results
+            if not retrieved_nodes or len(retrieved_nodes) == 0:
+                return {
+                    "response": (
+                        "I apologize, but I couldn't find any listings matching your criteria. "
+                        "Please try:\n"
+                        "- Increasing your budget\n"
+                        "- Reducing the number of guests\n"
+                        "- Broadening your search terms\n\n"
+                        "Feel free to ask me for recommendations with different preferences!"
+                    )
+                }
+            
+            # Build context from retrieved nodes
+            context_parts = []
+            for i, node in enumerate(retrieved_nodes[:6], 1):  # Top 6 results
+                metadata = node.metadata
+                listing_id = metadata.get('listing_id', 'unknown')
+                price = metadata.get('price', 'N/A')
+                guests = metadata.get('maxGuests', 'N/A')
+                category = metadata.get('category', 'Stay')
+                
+                context_parts.append(
+                    f"Listing {i}:\n"
+                    f"ID: {listing_id}\n"
+                    f"Price: ₹{price} per night\n"
+                    f"Max Guests: {guests}\n"
+                    f"Category: {category}\n"
+                    f"Description: {node.text}\n"
+                )
+            
+            context_snippet = "\n---\n".join(context_parts)
+            
+            # Build full prompt with system instructions and context
+            full_prompt = (
+                f"{chatbot.SYSTEM_PROMPT}\n\n"
+                f"RETRIEVED LISTINGS:\n{context_snippet}\n\n"
+                f"User request: {user_message}\n\n"
+                f"Based on the retrieved listings above, provide recommendations in the specified format."
+            )
+            
+            # Generate response
+            response = await Settings.llm.acomplete(full_prompt)
+            
+            return {"response": response.text.strip()}
 
-        return {"response": str(response)}
+    except HTTPException:
+        raise
     except Exception as e:
-        logger.error(f"❌ [CHAT] Error: {e}")
-        raise HTTPException(status_code=500, detail=str(e))
+        logger.exception("[CHAT] Failed")
+        if "429" in str(e) or "quota" in str(e).lower():
+            raise HTTPException(429, "Rate limit reached — try again in a minute")
+        raise HTTPException(500, f"Chat failed: {str(e)}")
 
 
 @app.post("/recommend")
@@ -141,7 +191,7 @@ async def recommend(payload: RecommendationRequest):
         loop = asyncio.get_running_loop()        
         
         _, vector_store, embed_model = await loop.run_in_executor(
-            None, lambda: chatbot.get_chat_engine(user_id=payload.user_id)
+            None, lambda: chatbot.create_chat_engine(user_id=payload.user_id)
         )
         engine = RecommendationEngine(vector_store, embed_model)
 
@@ -174,7 +224,7 @@ async def recommend_for_user(payload: UserHistoryRequest):
 
         print("⏳ [USER-REC] Loading engine")
         _, vector_store, embed_model = await loop.run_in_executor(
-            None, lambda: chatbot.get_chat_engine(user_id=payload.user_id)
+            None, lambda: chatbot.create_chat_engine(user_id=payload.user_id)
         )
 
         rec_engine = RecommendationEngine(vector_store, embed_model)
@@ -201,7 +251,7 @@ async def get_embedding(payload: EmbeddingRequest):
 
         print("⏳ [EMBED] Getting embedding model")
         _, _, embed_model = await loop.run_in_executor(
-            None, chatbot.get_chat_engine
+            None, chatbot.create_chat_engine
         )
 
         print("🧮 [EMBED] Generating embedding")
