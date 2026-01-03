@@ -13,6 +13,11 @@ nest_asyncio.apply()
 
 from app import chatbot
 
+try:
+    from app.recommender import RecommendationEngine
+except ImportError:
+    pass
+
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger(__name__)
 
@@ -35,12 +40,12 @@ async def lifespan(app: FastAPI):
     # (Optional) Shutdown logic goes here
     logger.info("🛑 [MAIN] Shutting down...")
 
-app = FastAPI()
+app = FastAPI(lifespan=lifespan)
 
 class ChatRequest(BaseModel):
     message: str
     listing_id: Optional[str] = None
-    user_id: str = None
+    user_id: Optional[str] = None
 
 class RecommendationRequest(BaseModel):
     listing_id: Optional[str] = None
@@ -117,7 +122,7 @@ async def chat_with_ai(request: ChatRequest):
                         f"\"\"\"\n{context_text[:800]}...\n\"\"\"\n\n"
                     )
 
-            full_prompt += user_message
+            full_prompt += user_message        
         
         response = chat_engine.chat(full_prompt)
         logger.info("✅ [CHAT] Response generated")
@@ -133,9 +138,6 @@ async def recommend(payload: RecommendationRequest):
     print("➡️ [RECOMMEND] Request received")
 
     try:
-        from app import chatbot
-        from app.recommender import RecommendationEngine
-
         loop = asyncio.get_running_loop()        
         
         _, vector_store, embed_model = await loop.run_in_executor(
@@ -167,15 +169,12 @@ async def recommend_for_user(payload: UserHistoryRequest):
     print("➡️ [USER-REC] Request received")
 
     try:
-        from app.chatbot import get_chat_engine
-        from app.recommender import RecommendationEngine
-        print("📦 [USER-REC] Imports done")
 
         loop = asyncio.get_running_loop()
 
         print("⏳ [USER-REC] Loading engine")
         _, vector_store, embed_model = await loop.run_in_executor(
-            None, lambda: get_chat_engine(user_id=payload.user_id)
+            None, lambda: chatbot.get_chat_engine(user_id=payload.user_id)
         )
 
         rec_engine = RecommendationEngine(vector_store, embed_model)
@@ -198,13 +197,11 @@ async def get_embedding(payload: EmbeddingRequest):
     print("➡️ [EMBED] Request received")
 
     try:
-        from app.chatbot import get_chat_engine
-
         loop = asyncio.get_running_loop()
 
         print("⏳ [EMBED] Getting embedding model")
         _, _, embed_model = await loop.run_in_executor(
-            None, get_chat_engine
+            None, chatbot.get_chat_engine
         )
 
         print("🧮 [EMBED] Generating embedding")

@@ -12,7 +12,7 @@ from llama_index.core.vector_stores import MetadataInfo, VectorStoreInfo
 from llama_index.core.chat_engine import ContextChatEngine, SimpleChatEngine
 from llama_index.core.vector_stores import MetadataFilter, MetadataFilters, FilterOperator
 import time
-from bson import ObjectId
+from bson import ObjectId, errors
 
 # Suppress warnings
 import warnings
@@ -88,6 +88,10 @@ def get_listing_context(listing_id: str) -> str | None:
         init_globals()  # ensure DB is connected
 
     try:
+        if not ObjectId.is_valid(listing_id):
+            print(f"⚠️ [CHATBOT] Invalid Listing ID format: {listing_id}")
+            return None
+
         collection = _mongo_client[DB_NAME][COLLECTION_NAME]
         doc = collection.find_one({"_id": ObjectId(listing_id)})
         
@@ -125,11 +129,15 @@ class SafeMongoDBAtlasVectorSearch(MongoDBAtlasVectorSearch):
             mongo_filter = {}
             for f in query.filters.filters:
                 if f.key == "owner" and isinstance(f.value, str):
-                    try: f.value = ObjectId(f.value)
-                    except: pass
+                    try: 
+                        f.value = ObjectId(f.value)
+                    except (errors.InvalidId, TypeError): 
+                        pass
 
-                if f.operator.value == "==": mongo_filter[f.key] = f.value
-                elif f.operator.value == "!=": mongo_filter[f.key] = {"$ne": f.value}
+                if f.operator == FilterOperator.NE or f.operator.value == "!=":
+                    mongo_filter[f.key] = {"$ne": f.value}
+                elif f.operator == FilterOperator.EQ or f.operator.value == "==":
+                    mongo_filter[f.key] = f.value
                 elif f.operator.value == ">": mongo_filter[f.key] = {"$gt": f.value}
                 elif f.operator.value == "<": mongo_filter[f.key] = {"$lt": f.value}
                 elif f.operator.value == ">=": mongo_filter[f.key] = {"$gte": f.value}
@@ -138,6 +146,8 @@ class SafeMongoDBAtlasVectorSearch(MongoDBAtlasVectorSearch):
             if mongo_filter:
                 params["filter"] = mongo_filter
                 print(f"🔍 [VECTOR] Applied Filter: {mongo_filter}")
+            else:
+                print("⚠️ [VECTOR] Filters present but none applied (Check operator logic)")
 
         # 3. Pipeline
         pipeline = [
@@ -209,9 +219,8 @@ def get_chat_engine(user_id: str = None):
 
     if user_id:
         print(f"🔒 [CHATBOT] Creating Engine for User: {user_id} (Excluding their listings)")
-        # This filter creates the "owner != user_id" logic
         user_filters.append(
-            MetadataFilter(key="owner", value=user_id, operator=FilterOperator.NE)
+            MetadataFilter(key="owner", value=str(user_id), operator=FilterOperator.NE)
         )        
 
     retriever = VectorIndexAutoRetriever(
