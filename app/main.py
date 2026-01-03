@@ -39,15 +39,17 @@ app = FastAPI()
 
 class ChatRequest(BaseModel):
     message: str
-    page_context: Optional[str] = "general"
     listing_id: Optional[str] = None
+    user_id: str = None
 
 class RecommendationRequest(BaseModel):
     listing_id: Optional[str] = None
     description: Optional[str] = None
+    user_id: Optional[str] = None
 
 class UserHistoryRequest(BaseModel):
     history_ids: List[str]
+    user_id: Optional[str] = None
     
 class EmbeddingRequest(BaseModel):
     text: str
@@ -71,19 +73,56 @@ def health():
     }
 
 @app.post("/chat")
-async def chat_with_ai(request: ChatRequest):
-    logger.info(f"➡️ [CHAT] Request: {request.message}")
+async def chat_with_ai(request: ChatRequest):    
+    target_listing_id = request.listing_id
+    user_id = request.user_id
+    message = request.message.lower()
+
+    logger.info(f"➡️ [CHAT] Request: {request.message} | Listing: {target_listing_id} | User: {user_id}")
 
     try:
-        # 1. Get the singleton engine
-        chat_engine, vector_store, embed_model = chatbot.get_chat_engine()
-        
-        # 2. Query the engine
-        response = chat_engine.chat(request.message)
-        
-        logger.info("✅ [CHAT] Response generated")
-        return {"response": str(response)}
+        is_recommendation_intent = any(
+            kw in message
+            for kw in ["recommend", "suggest", "find me", "show me", "listings under", "cheaper", "better", "alternatives", "similar"]
+        )
+        user_message = request.message
 
+        full_prompt = chatbot.SYSTEM_PROMPT + "\n\n"
+
+        if target_listing_id and not is_recommendation_intent:
+
+            context_text = chatbot.get_listing_context(target_listing_id)
+            
+            if not context_text:
+                return {"response": "Sorry, I couldn't find that listing. Please try again or ask about general recommendations."}
+            
+            full_prompt += (
+                f"CONTEXT: The user is asking about this specific listing:\n"
+                f"\"\"\"\n{context_text}\n\"\"\"\n\n"
+                f"USER QUESTION: {request.message}\n"
+                f"INSTRUCTION: Answer only using the information in the CONTEXT above. "
+                f"Do NOT recommend other listings. If the answer is not in the context, "
+                f"politely say you don't have that information."
+            )
+
+            chat_engine = chatbot.get_listing_specific_chat()
+        else:
+            chat_engine, _, _ = chatbot.get_chat_engine(user_id=user_id)
+
+            if target_listing_id and is_recommendation_intent:
+                context_text = chatbot.get_listing_context(target_listing_id)
+                if context_text:
+                    full_prompt += (
+                        f"The user is currently viewing this listing (can be used as reference):\n"
+                        f"\"\"\"\n{context_text[:800]}...\n\"\"\"\n\n"
+                    )
+
+            full_prompt += user_message
+        
+        response = chat_engine.chat(full_prompt)
+        logger.info("✅ [CHAT] Response generated")
+
+        return {"response": str(response)}
     except Exception as e:
         logger.error(f"❌ [CHAT] Error: {e}")
         raise HTTPException(status_code=500, detail=str(e))
@@ -96,31 +135,21 @@ async def recommend(payload: RecommendationRequest):
     try:
         from app import chatbot
         from app.recommender import RecommendationEngine
-
-        if chatbot._vector_store is None or chatbot._embed_model is None:
-            print("⏳ [RECOMMEND] Initializing components...")
-            chatbot.safe_init_chat_engine(timeout=30)
-
-        if chatbot._vector_store is None:
-            return {
-                "status": "warming_up",
-                "message": "Recommender warming up. Try again shortly."
-            }
-
-        engine = RecommendationEngine(
-            chatbot._vector_store,
-            chatbot._embed_model
+        
+        _, vector_store, embed_model = await loop.run_in_executor(
+            None, lambda: chatbot.get_chat_engine(user_id=payload.user_id)
         )
+        engine = RecommendationEngine(vector_store, embed_model)
 
         loop = asyncio.get_running_loop()
 
         if payload.listing_id:
             results = await loop.run_in_executor(
-                None, lambda: engine.recommend_by_id(payload.listing_id)
+                None, lambda: engine.recommend_by_id(payload.listing_id, user_id=payload.user_id)
             )
         elif payload.description:
             results = await loop.run_in_executor(
-                None, lambda: engine.recommend_by_text(payload.description)
+                None, lambda: engine.recommend_by_text(payload.description, user_id=payload.user_id)
             )
         else:
             results = []
@@ -146,7 +175,7 @@ async def recommend_for_user(payload: UserHistoryRequest):
 
         print("⏳ [USER-REC] Loading engine")
         _, vector_store, embed_model = await loop.run_in_executor(
-            None, get_chat_engine
+            None, lambda: get_chat_engine(user_id=payload.user_id)
         )
 
         rec_engine = RecommendationEngine(vector_store, embed_model)

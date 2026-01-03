@@ -9,8 +9,10 @@ from llama_index.embeddings.google_genai import GoogleGenAIEmbedding
 from llama_index.core.vector_stores.types import VectorStoreQuery, VectorStoreQueryResult
 from llama_index.core.retrievers import VectorIndexAutoRetriever
 from llama_index.core.vector_stores import MetadataInfo, VectorStoreInfo
-from llama_index.core.chat_engine import ContextChatEngine
+from llama_index.core.chat_engine import ContextChatEngine, SimpleChatEngine
+from llama_index.core.vector_stores import MetadataFilter, MetadataFilters, FilterOperator
 import time
+from bson import ObjectId
 
 # Suppress warnings
 import warnings
@@ -30,14 +32,78 @@ INDEX_NAME = "google_vector_index"
 EMBEDDING_KEY = "embedding_google"
 
 # --- GLOBAL SINGLETONS ---
+_mongo_client = None
 _chat_engine = None
 _vector_store = None
 _embed_model = None
+_index = None
+
+def init_globals():
+    """Initializes the heavy components (DB connection, Models) only once."""
+    global _mongo_client, _vector_store, _index, _embed_model
+
+    if _index is not None:
+        return # Already initialized
+
+    print("⚡ [CHATBOT] Loading Global Resources...")
+    
+    # 1. Models
+    Settings.llm = GoogleGenAI(model="models/gemini-2.5-flash")
+    _embed_model = GoogleGenAIEmbedding(model_name="models/text-embedding-004")
+    Settings.embed_model = _embed_model
+
+    # 2. Database
+    _mongo_client = pymongo.MongoClient(MONGO_URI)
+    
+    _vector_store = SafeMongoDBAtlasVectorSearch(
+        _mongo_client,
+        db_name=DB_NAME,
+        collection_name=COLLECTION_NAME,
+        vector_index_name=INDEX_NAME,
+        text_key="text_for_ai",
+        embedding_key=EMBEDDING_KEY,
+    )
+
+    _index = VectorStoreIndex.from_vector_store(_vector_store)
+    print("✅ [CHATBOT] Globals Ready")
 
 def is_ready():
     ready = _chat_engine is not None
     print(f"🩺 [CHATBOT] is_ready = {ready}")
     return ready
+
+def get_listing_specific_chat():
+    """Simple chat engine without retriever — only uses provided context."""
+    return SimpleChatEngine.from_defaults(
+        llm=Settings.llm,
+    )
+
+def get_listing_context(listing_id: str) -> str | None:
+    """
+    Fetch full text/metadata of a single listing by ID.
+    Returns formatted string or None if not found.
+    """
+    global _mongo_client
+    if not _mongo_client:
+        init_globals()  # ensure DB is connected
+
+    try:
+        collection = _mongo_client[DB_NAME][COLLECTION_NAME]
+        doc = collection.find_one({"_id": ObjectId(listing_id)})
+        
+        if not doc:
+            print(f"⚠️ Listing {listing_id} not found")
+            return None
+
+        text = doc.get("text_for_ai", "")
+        if not text:
+            return None
+
+        return text  # already well-formatted
+
+    except Exception as e:
+        print(f"❌ Error fetching listing {listing_id}: {e}")
+        return None
 
 class SafeMongoDBAtlasVectorSearch(MongoDBAtlasVectorSearch):
     """
@@ -58,7 +124,12 @@ class SafeMongoDBAtlasVectorSearch(MongoDBAtlasVectorSearch):
         if query.filters:
             mongo_filter = {}
             for f in query.filters.filters:
+                if f.key == "owner" and isinstance(f.value, str):
+                    try: f.value = ObjectId(f.value)
+                    except: pass
+
                 if f.operator.value == "==": mongo_filter[f.key] = f.value
+                elif f.operator.value == "!=": mongo_filter[f.key] = {"$ne": f.value}
                 elif f.operator.value == ">": mongo_filter[f.key] = {"$gt": f.value}
                 elif f.operator.value == "<": mongo_filter[f.key] = {"$lt": f.value}
                 elif f.operator.value == ">=": mongo_filter[f.key] = {"$gte": f.value}
@@ -66,6 +137,7 @@ class SafeMongoDBAtlasVectorSearch(MongoDBAtlasVectorSearch):
             
             if mongo_filter:
                 params["filter"] = mongo_filter
+                print(f"🔍 [VECTOR] Applied Filter: {mongo_filter}")
 
         # 3. Pipeline
         pipeline = [
@@ -74,7 +146,12 @@ class SafeMongoDBAtlasVectorSearch(MongoDBAtlasVectorSearch):
                 "$project": {
                     "_id": 1,
                     self._text_key: 1,
-                    self._metadata_key: 1,
+                    "price": 1,
+                    "maxGuests": 1,
+                    "category": 1,
+                    "image": 1,
+                    "location": 1,
+                    "owner": 1,
                     "score": {"$meta": "vectorSearchScore"}
                 }
             }
@@ -90,13 +167,23 @@ class SafeMongoDBAtlasVectorSearch(MongoDBAtlasVectorSearch):
         for res in cursor:
             text = res.get(self._text_key, "")
             score = res.get("score", 0.0)
-            id_str = str(res["_id"]) # Fix ObjectId
-            metadata = res.get(self._metadata_key, {})
+            id_str = str(res["_id"])
+            
+            metadata = {
+                "listing_id": id_str,
+                "price": res.get("price", "N/A"),
+                "maxGuests": res.get("maxGuests", "N/A"),
+                "category": res.get("category", "Stay"),
+                "owner": str(res.get("owner", "")),
+            }
 
-            # Ensure ID is available in metadata for the LLM to see explicitly
-            metadata['listing_id'] = id_str 
+            img_data = res.get("image", {})
+            if isinstance(img_data, dict):
+                metadata["url"] = img_data.get("url", "")
+            
+            final_text = f"{text}\n[METADATA: Price=${metadata['price']}, Guests={metadata['maxGuests']}]" 
 
-            node = TextNode(id_=id_str, text=text, metadata=metadata)
+            node = TextNode(id_=id_str, text=final_text, metadata=metadata)
             nodes.append(node)
             ids.append(id_str)
             similarities.append(score)
@@ -114,65 +201,43 @@ class SafeMongoDBAtlasVectorSearch(MongoDBAtlasVectorSearch):
         print(f"✅ [VECTOR] Retrieved {len(nodes)} nodes")
         return VectorStoreQueryResult(nodes=nodes, similarities=similarities, ids=ids)
 
-def get_chat_engine():
-    global _chat_engine, _vector_store, _embed_model
+def get_chat_engine(user_id: str = None):
+    if not _index:
+        init_globals()
 
-    if _chat_engine is not None:
-        print("♻️ [CHATBOT] Returning cached chat engine")
-        return _chat_engine, _vector_store, _embed_model
+    user_filters = []
 
-    print("⚡ [CHATBOT] Initializing chatbot components")
-
-    print("🧠 [CHATBOT] Initializing LLM (Gemini)")
-    Settings.llm = GoogleGenAI(model="models/gemini-2.5-flash")
-    print("🧠 [CHATBOT] LLM initialized")
-
-    print("🌐 Connecting to Google GenAI Embeddings...")
-    _embed_model = GoogleGenAIEmbedding(model_name="models/text-embedding-004")
-    Settings.embed_model = _embed_model
-    print("🌐 [CHATBOT] Embedding model loaded")
-
-    print("🗄️ [CHATBOT] Connecting to MongoDB Atlas")
-    mongo_client = pymongo.MongoClient(MONGO_URI)
-    try:
-        mongo_client.admin.command('ping')
-        print("🗄️ [CHATBOT] MongoDB ping OK")
-    except Exception as e:
-        print("⚠️ [CHATBOT] MongoDB ping failed", str(e))
-    
-    _vector_store = SafeMongoDBAtlasVectorSearch(
-        mongo_client,
-        db_name=DB_NAME,
-        collection_name=COLLECTION_NAME,
-        vector_index_name=INDEX_NAME,
-        text_key="text_for_ai",
-        embedding_key=EMBEDDING_KEY,
-        metadata_key="image"
-    )
-
-    print("📚 [CHATBOT] Building VectorStoreIndex")
-    index = VectorStoreIndex.from_vector_store(_vector_store)
-
-    print("🔎 [CHATBOT] Creating retriever")
-    vector_store_info = VectorStoreInfo(
-        content_info="Listings of villas, houses and apartments",
-        metadata_info=[
-            MetadataInfo(name="price", type="float", description="The nightly price in INR. Use this for 'under ₹X' queries."),
-            MetadataInfo(name="category", type="string", description="The style of the property (e.g. 'Villa', 'Castle', 'Loft'). Do NOT use this for cities or neighborhoods like 'Midtown'."),
-            MetadataInfo(name="maxGuests", type="integer", description="The maximum number of guests allowed."),
-        ]
-    )
+    if user_id:
+        print(f"🔒 [CHATBOT] Creating Engine for User: {user_id} (Excluding their listings)")
+        # This filter creates the "owner != user_id" logic
+        user_filters.append(
+            MetadataFilter(key="owner", value=user_id, operator=FilterOperator.NE)
+        )        
 
     retriever = VectorIndexAutoRetriever(
-        index,
-        vector_store_info=vector_store_info,
+        _index,
+        vector_store_info=VectorStoreInfo(
+            content_info="Listings",
+            metadata_info=[
+                MetadataInfo(name="price", type="float", description="Price per night"),
+                MetadataInfo(name="maxGuests", type="integer", description="Max guests"),
+                MetadataInfo(name="category", type="string", description="Category"),
+                MetadataInfo(name="owner", type="string", description="Owner ID"),
+            ]
+        ),
         similarity_top_k=5,
-        empty_query_top_k=10,
+        extra_filters=MetadataFilters(filters=user_filters) if user_filters else None,
         verbose=True
+    )    
+
+    _chat_engine = ContextChatEngine.from_defaults(
+        retriever=retriever,
     )
 
-    # 4. Create Engine with FORMATTING Instructions
-    system_prompt = (
+    print(f"✅ [CHATBOT] Engine fully initialized at {time.strftime('%Y-%m-%d %H:%M:%S')}")
+    return _chat_engine, _vector_store, _embed_model
+
+SYSTEM_PROMPT = (
         "You are StayNest's AI Concierge, a sophisticated and helpful assistant dedicated to finding the perfect luxury stay for users.\n\n"
         "YOUR GOAL: Recommend the most relevant listings from the provided context. Always be polite, concise, and elegant in tone.\n\n"
         "CORE RULES - YOU MUST FOLLOW THESE EXACTLY:\n\n"
@@ -205,13 +270,7 @@ def get_chat_engine():
         "   - If context is empty or contains 'SYSTEM_NOTE: ZERO results', politely apologize and suggest broadening the search.\n\n"
         "8. GENERAL BEHAVIOR:\n"
         "   - Do not output raw JSON.\n"
-        "   - Keep responses concise (3-6 recommendations max)."
+        "   - Keep responses concise (3-6 recommendations max).\n\n"
+        "9. OWNER LISTINGS:\n"
+        "   - Do not show the user's own properties."
     )
-
-    _chat_engine = ContextChatEngine.from_defaults(
-        retriever=retriever,
-        system_prompt=system_prompt
-    )
-
-    print(f"✅ [CHATBOT] Engine fully initialized at {time.strftime('%Y-%m-%d %H:%M:%S')}")
-    return _chat_engine, _vector_store, _embed_model
