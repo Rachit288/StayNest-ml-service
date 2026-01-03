@@ -135,13 +135,13 @@ async def recommend(payload: RecommendationRequest):
     try:
         from app import chatbot
         from app.recommender import RecommendationEngine
+
+        loop = asyncio.get_running_loop()        
         
         _, vector_store, embed_model = await loop.run_in_executor(
             None, lambda: chatbot.get_chat_engine(user_id=payload.user_id)
         )
         engine = RecommendationEngine(vector_store, embed_model)
-
-        loop = asyncio.get_running_loop()
 
         if payload.listing_id:
             results = await loop.run_in_executor(
