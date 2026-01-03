@@ -48,7 +48,7 @@ def init_globals():
     print("⚡ [CHATBOT] Loading Global Resources...")
     
     # 1. Models
-    Settings.llm = GoogleGenAI(model="models/gemini-2.5-flash")
+    Settings.llm = GoogleGenAI(model="models/gemini-3-flash")
     _embed_model = GoogleGenAIEmbedding(model_name="models/text-embedding-004")
     Settings.embed_model = _embed_model
 
