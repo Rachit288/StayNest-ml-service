@@ -55,7 +55,7 @@ def init_globals():
     
     # 1. Models - Gemma 3 (27B)
     Settings.llm = GoogleGenAI(
-        model="models/gemma-3-27b-it",
+        model="models/gemma-3-12b-it",
         api_key=GOOGLE_API_KEY,
     )
 
