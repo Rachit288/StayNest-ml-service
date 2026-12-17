@@ -5,13 +5,13 @@ from llama_index.core import VectorStoreIndex, Settings
 from llama_index.core.schema import TextNode
 from llama_index.vector_stores.mongodb import MongoDBAtlasVectorSearch
 from llama_index.llms.google_genai import GoogleGenAI
-from llama_index.embeddings.google_genai import GoogleGenAIEmbedding
 from llama_index.core.vector_stores.types import VectorStoreQuery, VectorStoreQueryResult
 from llama_index.core.retrievers import VectorIndexAutoRetriever
 from llama_index.core.vector_stores import MetadataInfo, VectorStoreInfo
 from llama_index.core.chat_engine import ContextChatEngine, SimpleChatEngine
 from llama_index.core.memory import ChatMemoryBuffer
 from llama_index.core.vector_stores import MetadataFilter, MetadataFilters, FilterOperator
+from llama_index.core.embeddings import MockEmbedding
 import time
 from bson import ObjectId, errors
 import logging
@@ -34,8 +34,8 @@ GOOGLE_API_KEY = os.getenv("GOOGLE_API_KEY")
 DB_NAME = "test"
 COLLECTION_NAME = "listings"
 
-INDEX_NAME = "google_vector_index"
-EMBEDDING_KEY = "embedding_google"
+INDEX_NAME = "listings_auto_index"
+EMBEDDING_KEY = "embedding_google"  # required by the vector store constructor; unused with autoEmbed
 
 # --- GLOBAL SINGLETONS ---
 _mongo_client = None
@@ -53,17 +53,16 @@ def init_globals():
 
     print("⚡ [CHATBOT] Loading Global Resources...")
     
-    # 1. Models - Gemma 3 (27B)
+    # 1. Models - Gemini 2.5 Flash
     Settings.llm = GoogleGenAI(
-        model="models/gemma-3-12b-it",
+        model="models/gemini-2.5-flash",
         api_key=GOOGLE_API_KEY,
     )
 
     # ---- Embeddings ----
-    _embed_model = GoogleGenAIEmbedding(
-        model_name="models/text-embedding-004",
-        api_key=GOOGLE_API_KEY,
-    )
+    # Atlas generates the embeddings (autoEmbed index on text_for_ai).
+    # LlamaIndex still wants an embed model object, so we give it a placeholder.
+    _embed_model = MockEmbedding(embed_dim=1024)
     Settings.embed_model = _embed_model
 
     # 2. Database
@@ -150,13 +149,30 @@ def extract_guest_filter(message: str) -> MetadataFilter | None:
     
     return None
 
+class SearchRateLimited(Exception):
+    """Atlas automated-embedding query rejected for exceeding the rate limit."""
 
 class SafeMongoDBAtlasVectorSearch(MongoDBAtlasVectorSearch):
     """
     Fixes ObjectId conversion, handles Filters robustly, and ensures Type Safety.
     Includes AUTOMATIC FALLBACK that preserves owner filter.
+    Queries Atlas with TEXT (automated embedding), not with a query vector.
     """
     def _query(self, query: VectorStoreQuery, **kwargs) -> VectorStoreQueryResult:
+        try:
+            return self._search_with_fallback(query)
+        except SearchRateLimited:
+            # Atlas rejected the query for exceeding the per-minute limit. Tell the chat LLM
+            # (and the recommender, which ignores this node) instead of pretending nothing matched.
+            print("⏳ [VECTOR] Rate limit hit, returning SEARCH_BUSY note")
+            busy_node = TextNode(
+                id_="search_busy",
+                text="SYSTEM_NOTE: SEARCH_BUSY. The search service is temporarily rate limited.",
+                metadata={},
+            )
+            return VectorStoreQueryResult(nodes=[busy_node], similarities=[0.0], ids=["search_busy"])
+
+    def _search_with_fallback(self, query: VectorStoreQuery) -> VectorStoreQueryResult:
         print("🔍 [VECTOR] Query Start...")
         
         # 1. Try Strict Search (With Filters)
@@ -186,10 +202,15 @@ class SafeMongoDBAtlasVectorSearch(MongoDBAtlasVectorSearch):
         return result
 
     def _execute_mongo_search(self, query: VectorStoreQuery, use_filters: bool = True) -> VectorStoreQueryResult:
+        query_text = (query.query_str or "").strip()
+        if not query_text:
+            print("⚠️ [VECTOR] Empty query_str, using a generic query")
+            query_text = "luxury vacation rental"
+
         params = {
             "index": self._vector_index_name,
-            "path": self._embedding_key,
-            "queryVector": query.query_embedding,
+            "path": self._text_key,          # "text_for_ai", the autoEmbed field
+            "query": query_text,
             "numCandidates": query.similarity_top_k * 10,
             "limit": query.similarity_top_k,
         }
@@ -310,6 +331,8 @@ class SafeMongoDBAtlasVectorSearch(MongoDBAtlasVectorSearch):
             return VectorStoreQueryResult(nodes=nodes, similarities=similarities, ids=ids)
             
         except Exception as e:
+            if "rate limit" in str(e).lower():
+                raise SearchRateLimited(str(e)) from e
             print(f"❌ [VECTOR] Aggregation failed: {e}")
             import traceback
             traceback.print_exc()
@@ -448,5 +471,8 @@ SYSTEM_PROMPT = (
         "   - Keep responses concise (3-6 recommendations max).\n"
         "   - Be conversational and helpful.\n\n"
         "9. OWNER LISTINGS:\n"
-        "   - Do not show the user's own properties."
+        "   - Do not show the user's own properties.\n\n"
+        "10. SEARCH BUSY:\n"
+        "   - If context contains 'SYSTEM_NOTE: SEARCH_BUSY', apologise briefly and ask the user to try again in about a minute.\n"
+        "   - Do not recommend any listings and do not claim that no listings exist."
     )
