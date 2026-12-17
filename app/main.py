@@ -53,10 +53,7 @@ class RecommendationRequest(BaseModel):
 
 class UserHistoryRequest(BaseModel):
     history_ids: List[str]
-    user_id: Optional[str] = None
-    
-class EmbeddingRequest(BaseModel):
-    text: str
+    user_id: Optional[str] = None 
 
 @app.get("/")
 def home():
@@ -241,32 +238,7 @@ async def recommend_for_user(payload: UserHistoryRequest):
         print("❌ [USER-REC] Error occurred")
         traceback.print_exc()
         raise HTTPException(status_code=500, detail=str(e))
-
-@app.post("/get-embedding")
-async def get_embedding(payload: EmbeddingRequest):
-    print("➡️ [EMBED] Request received")
-
-    try:
-        loop = asyncio.get_running_loop()
-
-        print("⏳ [EMBED] Getting embedding model")
-        _, _, embed_model = await loop.run_in_executor(
-            None, chatbot.create_chat_engine
-        )
-
-        print("🧮 [EMBED] Generating embedding")
-        vector = await loop.run_in_executor(
-            None, lambda: embed_model.get_text_embedding(payload.text)
-        )
-
-        print(f"✅ [EMBED] Generated vector of length {len(vector)}")
-        return {"embedding": vector}
-
-    except Exception as e:
-        print("❌ [EMBED] Error occurred")
-        traceback.print_exc()
-        raise HTTPException(status_code=500, detail=str(e))
-    
+   
 if __name__ == "__main__":
     # This block is now only used for local development
     port = int(os.environ.get("PORT", 8000))
